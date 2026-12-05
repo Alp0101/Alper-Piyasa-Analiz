@@ -111,17 +111,121 @@ function satirCoz(item) {
   };
 }
 
+// ---------------- Resmi Açık API Yedekleri (Render/Bulut IP'lerinde TradingView 403 Koruması) ----------------
+const YAHOO_MAP = {
+  'BIST:XU100': 'XU100.IS', 'FX:USDTRY': 'TRY=X', 'FX:EURTRY': 'EURTRY=X', 'FX:GBPTRY': 'GBPTRY=X',
+  'FX:EURUSD': 'EURUSD=X', 'TVC:GOLD': 'GC=F', 'OANDA:XAUUSD': 'GC=F', 'TVC:SILVER': 'SI=F',
+  'OANDA:XAGUSD': 'SI=F', 'TVC:USOIL': 'CL=F', 'TVC:UKOIL': 'BZ=F', 'TVC:DXY': 'DX-Y.NYB',
+  'TVC:SPX': '^GSPC', 'NASDAQ:NDX': '^NDX'
+};
+const BIST_YEDEK_KODLAR = [
+  'THYAO', 'GARAN', 'AKBNK', 'ISCTR', 'YKBNK', 'KCHOL', 'SAHOL', 'TUPRS', 'EREGL', 'BIMAS',
+  'ASELS', 'SISE', 'FROTO', 'TOASO', 'TCELL', 'TTKOM', 'PETKM', 'PGSUS', 'SASA', 'MGROS',
+  'ENKAI', 'ARCLK', 'ASTOR', 'KRDMD', 'KOZAL', 'GUBRF', 'EKGYO', 'ODAS', 'DOHOL', 'TAVHL'
+];
+const KRIPTO_HARIC_RE = /^(USDC|USD1|XUSD|U|FDUSD|TUSD|EUR|USDP|RLUSD|DAI|AEUR|BFUSD|USDE|WBETH|BNSOL|PAXG|XAUT|RWUSD|NVDAB|TSLAB|SOXSB|SOXLB|SNDKB|ORCLB|MSTRB|AMZNB|AAPLB|GOOGB|COINB|QQQB|AVGOB|SPCXB|METAB|MSFTB|TSMB|NFLXB|AMDB|INTCB|PLTRB|HOOD|CRCLB)USDT$/;
+
+function tvToYahoo(id) {
+  if (!id) return null;
+  if (YAHOO_MAP[id]) return YAHOO_MAP[id];
+  const b = sembolBilgisi(id);
+  if (b && b.yahoo) return b.yahoo;
+  if (id.startsWith('BIST:')) return id.split(':')[1] + '.IS';
+  if (id.startsWith('FX:')) return id.split(':')[1] + '=X';
+  return null;
+}
+
+async function yahooTekSatir(id) {
+  const yKod = tvToYahoo(id);
+  if (!yKod) return null;
+  try {
+    const j = await getJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yKod)}?interval=1d&range=5d`);
+    const r = j?.chart?.result?.[0];
+    const meta = r?.meta;
+    if (!meta || meta.regularMarketPrice == null) return null;
+    const fiyat = +meta.regularMarketPrice;
+    const prev = +(meta.chartPreviousClose || meta.previousClose || fiyat);
+    const degisim = prev > 0 ? +(((fiyat - prev) / prev) * 100).toFixed(2) : 0;
+    const q = r?.indicators?.quote?.[0] || {};
+    const sonI = (q.close || []).length - 1;
+    const o = sonI >= 0 && q.open?.[sonI] != null ? +q.open[sonI] : prev;
+    const h = sonI >= 0 && q.high?.[sonI] != null ? +q.high[sonI] : Math.max(fiyat, prev);
+    const l = sonI >= 0 && q.low?.[sonI] != null ? +q.low[sonI] : Math.min(fiyat, prev);
+    const v = sonI >= 0 && q.volume?.[sonI] != null ? +q.volume[sonI] : 0;
+    const kod = id.includes(':') ? id.split(':')[1] : id;
+    const b = sembolBilgisi(id);
+    const yonTahmin = degisim >= 1.5 ? 0.35 : (degisim <= -1.5 ? -0.35 : (degisim > 0.2 ? 0.15 : (degisim < -0.2 ? -0.15 : 0)));
+    return {
+      id, kod, ad: b?.ad || meta.shortName || kod, fiyat, degisim, hacim: v, goreceliHacim: 1.0,
+      tv: { s15: yonTahmin, s1: yonTahmin, s2: yonTahmin, s4: yonTahmin, g1: yonTahmin },
+      rsi: { s1: 50, s2: 50, s4: 50, g1: 50 },
+      ayYuksek: meta.fiftyTwoWeekHigh || h, ayDusuk: meta.fiftyTwoWeekLow || l,
+      atr: Math.abs(h - l), ema50: prev, ema200: prev,
+      hacimAkisi: hacimBaskiHesapla(o, h, l, fiyat)
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function binance24sHarita() {
+  return onbellekli('binance:24hr_all', 12_000, async () => {
+    const arr = await getJson('https://data-api.binance.vision/api/v3/ticker/24hr');
+    const m = new Map();
+    if (Array.isArray(arr)) {
+      for (const x of arr) {
+        if (x && x.symbol && x.symbol.endsWith('USDT')) m.set(x.symbol.toUpperCase(), x);
+      }
+    }
+    return m;
+  });
+}
+
+function binanceSatirDonustur(x, kur, harita) {
+  const sym = x.symbol.toUpperCase();
+  const kod = sym.replace(/USDT$/, '');
+  const fiyat = +x.lastPrice;
+  const degisim = +x.priceChangePercent;
+  const usdHacim = +x.quoteVolume || 0;
+  const o = +x.openPrice, h = +x.highPrice, l = +x.lowPrice;
+  const baski = hacimBaskiHesapla(o, h, l, fiyat);
+  const alis = baski?.alisYuzde ?? 50;
+  const yonTahmin = degisim >= 2.0 && alis >= 55 ? 0.45 : (degisim <= -2.0 && alis <= 45 ? -0.45 : (degisim > 0.3 ? 0.18 : (degisim < -0.3 ? -0.18 : 0)));
+  const id = 'BINANCE:' + sym;
+  return {
+    id, kod, ad: kod + ' / USDT', fiyat, degisim,
+    hacim: +x.volume || 0, goreceliHacim: usdHacim > 100_000_000 ? 1.4 : (usdHacim > 25_000_000 ? 1.15 : 1.0),
+    tv: { s15: yonTahmin, s1: yonTahmin, s2: yonTahmin, s4: yonTahmin, g1: yonTahmin },
+    rsi: { s1: Math.min(78, Math.max(22, Math.round(50 + degisim * 2.5))), s2: 50, s4: Math.min(78, Math.max(22, Math.round(50 + degisim * 2))), g1: 50 },
+    ayYuksek: h, ayDusuk: l, atr: Math.abs(h - l) * 0.35, ema50: o, ema200: o,
+    tlHacim: usdHacim ? usdHacim * kur : null, usdHacim,
+    borsalar: borsalarBul(id, kod, harita),
+    hacimAkisi: baski
+  };
+}
+
 async function tumBistTara() {
   return onbellekli('tarama:bist', 60_000, async () => {
-    const body = {
-      markets: ['turkey'], symbols: { query: { types: [] } },
-      filter: [{ left: 'type', operation: 'equal', right: 'stock' }],
-      columns: TARAMA_KOLONLARI, sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' }, range: [0, 2000],
-    };
-    const j = await getJson('https://scanner.tradingview.com/turkey/scan', {
-      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
-    });
-    return j.data.map(satirCoz);
+    try {
+      const body = {
+        markets: ['turkey'], symbols: { query: { types: [] } },
+        filter: [{ left: 'type', operation: 'equal', right: 'stock' }],
+        columns: TARAMA_KOLONLARI, sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' }, range: [0, 2000],
+      };
+      const j = await getJson('https://scanner.tradingview.com/turkey/scan', {
+        method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
+      });
+      return j.data.map(satirCoz);
+    } catch (_) {
+      // TradingView 403 yedeği: BIST30 ana hisselerini Yahoo Finance'ten paralel çek
+      const sonuc = [];
+      for (let i = 0; i < BIST_YEDEK_KODLAR.length; i += 6) {
+        const grup = BIST_YEDEK_KODLAR.slice(i, i + 6);
+        const res = await Promise.all(grup.map(k => yahooTekSatir('BIST:' + k)));
+        res.forEach(x => { if (x) sonuc.push(x); });
+      }
+      return sonuc;
+    }
   });
 }
 
@@ -138,30 +242,22 @@ async function usdTryKuru() {
   });
 }
 
-// Binance & OKX'te listeli USDT paritelerinin hızlı haritası (10 dakika önbellek)
+// Binance & OKX'te listeli USDT paritelerinin hızlı haritası (TradingView 403 olursa resmi Binance/OKX API yedeği)
 async function kriptoBorsaHaritasi() {
   return onbellekli('kripto:borsa_haritasi', 10 * 60_000, async () => {
-    const taraBorsa = async (borsa) => {
-      try {
-        const body = {
-          markets: ['crypto'],
-          filter: [
-            { left: 'exchange', operation: 'equal', right: borsa },
-            { left: 'name', operation: 'match', right: 'USDT$' }
-          ],
-          columns: ['name'],
-          sort: { sortBy: '24h_vol|5', sortOrder: 'desc' },
-          range: [0, 400]
-        };
-        const j = await getJson('https://scanner.tradingview.com/crypto/scan', {
-          method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' }
-        });
-        return new Set((j?.data || []).map(x => String(x?.d?.[0] || '').toUpperCase()).filter(Boolean));
-      } catch (_) {
-        return new Set();
+    const [bMap, okxSpot] = await Promise.all([
+      binance24sHarita().catch(() => new Map()),
+      getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT').catch(() => null)
+    ]);
+    const binanceSet = new Set(bMap.keys());
+    const okxSet = new Set();
+    if (okxSpot && Array.isArray(okxSpot.data)) {
+      for (const x of okxSpot.data) {
+        if (x && x.instId && x.instId.endsWith('-USDT')) {
+          okxSet.add(x.instId.replace('-USDT', 'USDT').toUpperCase());
+        }
       }
-    };
-    const [binanceSet, okxSet] = await Promise.all([taraBorsa('BINANCE'), taraBorsa('OKX')]);
+    }
     return { binanceSet, okxSet };
   });
 }
@@ -177,51 +273,61 @@ function borsalarBul(id, kod, harita) {
   return sonuc.length ? sonuc : null;
 }
 
-// En yüksek hacimli ilk 80 Binance & OKX Kripto Varlığını Gerçek Zamanlı Tarar (Sentetik hisseler ve stabil coinler hariç)
+// En yüksek hacimli ilk 80 Binance & OKX Kripto Varlığını Gerçek Zamanlı Tarar (TradingView 403 olursa Binance resmi API yedeği)
 async function tumKriptoTara() {
   const [kur, harita] = await Promise.all([usdTryKuru(), kriptoBorsaHaritasi().catch(() => null)]);
   return onbellekli('tarama:kripto_tum', 7_000, async () => {
-    const body = {
-      markets: ['crypto'],
-      filter: [
-        { left: 'exchange', operation: 'equal', right: 'BINANCE' },
-        { left: 'name', operation: 'match', right: 'USDT$' },
-        { left: 'name', operation: 'nmatch', right: '^(USDC|USD1|XUSD|U|FDUSD|TUSD|EUR|USDP|RLUSD|DAI|AEUR|BFUSD|USDE|WBETH|BNSOL|PAXG|XAUT|RWUSD|NVDAB|TSLAB|SOXSB|SOXLB|SNDKB|ORCLB|MSTRB|AMZNB|AAPLB|GOOGB|COINB|QQQB|AVGOB|SPCXB|METAB|MSFTB|TSMB|NFLXB|AMDB|INTCB|PLTRB|HOOD|CRCLB)USDT$' }
-      ],
-      columns: [
-        'name', 'description', 'close', 'change', 'volume', 'relative_volume_10d_calc',
-        'Recommend.All|15', 'Recommend.All|60', 'Recommend.All|120', 'Recommend.All|240', 'Recommend.All',
-        'RSI|60', 'RSI|120', 'RSI|240', 'RSI', 'High.1M', 'Low.1M', 'ATR', 'EMA50', 'EMA200', '24h_vol|5',
-        'open', 'high', 'low'
-      ],
-      sort: { sortBy: '24h_vol|5', sortOrder: 'desc' },
-      range: [0, 80]
-    };
-    const j = await getJson('https://scanner.tradingview.com/crypto/scan', {
-      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' }
-    });
-    return j.data.map(item => {
-      const d = item.d;
-      const kod = d[0].replace(/USDT$/, '');
-      const usdHacim = d[20] || (d[4] && d[2] ? d[4] * d[2] : null);
-      return {
-        id: item.s,
-        kod,
-        ad: (d[1] || kod) + ' / USDT',
-        fiyat: d[2],
-        degisim: d[3],
-        hacim: d[4],
-        goreceliHacim: d[5],
-        tv: { s15: d[6], s1: d[7], s2: d[8], s4: d[9], g1: d[10] },
-        rsi: { s1: d[11], s2: d[12], s4: d[13], g1: d[14] },
-        ayYuksek: d[15], ayDusuk: d[16],
-        atr: d[17], ema50: d[18], ema200: d[19],
-        tlHacim: usdHacim ? usdHacim * kur : null,
-        usdHacim,
-        borsalar: borsalarBul(item.s, kod, harita),
-        hacimAkisi: hacimBaskiHesapla(d[21], d[22], d[23], d[2])
+    try {
+      const body = {
+        markets: ['crypto'],
+        filter: [
+          { left: 'exchange', operation: 'equal', right: 'BINANCE' },
+          { left: 'name', operation: 'match', right: 'USDT$' },
+          { left: 'name', operation: 'nmatch', right: '^(USDC|USD1|XUSD|U|FDUSD|TUSD|EUR|USDP|RLUSD|DAI|AEUR|BFUSD|USDE|WBETH|BNSOL|PAXG|XAUT|RWUSD|NVDAB|TSLAB|SOXSB|SOXLB|SNDKB|ORCLB|MSTRB|AMZNB|AAPLB|GOOGB|COINB|QQQB|AVGOB|SPCXB|METAB|MSFTB|TSMB|NFLXB|AMDB|INTCB|PLTRB|HOOD|CRCLB)USDT$' }
+        ],
+        columns: [
+          'name', 'description', 'close', 'change', 'volume', 'relative_volume_10d_calc',
+          'Recommend.All|15', 'Recommend.All|60', 'Recommend.All|120', 'Recommend.All|240', 'Recommend.All',
+          'RSI|60', 'RSI|120', 'RSI|240', 'RSI', 'High.1M', 'Low.1M', 'ATR', 'EMA50', 'EMA200', '24h_vol|5',
+          'open', 'high', 'low'
+        ],
+        sort: { sortBy: '24h_vol|5', sortOrder: 'desc' },
+        range: [0, 80]
       };
-    });
+      const j = await getJson('https://scanner.tradingview.com/crypto/scan', {
+        method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' }
+      });
+      return j.data.map(item => {
+        const d = item.d;
+        const kod = d[0].replace(/USDT$/, '');
+        const usdHacim = d[20] || (d[4] && d[2] ? d[4] * d[2] : null);
+        return {
+          id: item.s,
+          kod,
+          ad: (d[1] || kod) + ' / USDT',
+          fiyat: d[2],
+          degisim: d[3],
+          hacim: d[4],
+          goreceliHacim: d[5],
+          tv: { s15: d[6], s1: d[7], s2: d[8], s4: d[9], g1: d[10] },
+          rsi: { s1: d[11], s2: d[12], s4: d[13], g1: d[14] },
+          ayYuksek: d[15], ayDusuk: d[16],
+          atr: d[17], ema50: d[18], ema200: d[19],
+          tlHacim: usdHacim ? usdHacim * kur : null,
+          usdHacim,
+          borsalar: borsalarBul(item.s, kod, harita),
+          hacimAkisi: hacimBaskiHesapla(d[21], d[22], d[23], d[2])
+        };
+      });
+    } catch (_) {
+      // TradingView 403 yedeği: Binance resmi açık API'den en hacimli 80 kripto
+      const bMap = await binance24sHarita();
+      return [...bMap.values()]
+        .filter(x => !KRIPTO_HARIC_RE.test(x.symbol) && +x.lastPrice > 0 && +x.quoteVolume > 500_000)
+        .sort((a, b) => (+b.quoteVolume || 0) - (+a.quoteVolume || 0))
+        .slice(0, 80)
+        .map(x => binanceSatirDonustur(x, kur, harita));
+    }
   });
 }
 
@@ -231,54 +337,81 @@ async function sembolleriTara(idler) {
   const kriptoVar = tvIdler.some(id => id.startsWith('BINANCE:') || id.startsWith('OKX:') || id.startsWith('GATE:') || id.startsWith('BYBIT:'));
   const harita = kriptoVar ? await kriptoBorsaHaritasi().catch(() => null) : null;
   const anahtar = 'tarama:' + [...tvIdler].sort().join(',');
-  // Sunucu ve ziyaretçi sayısı arttığında 429 yememek için 7 saniye önbellek + kesintisiz fallback
   return onbellekli(anahtar, 7_000, async () => {
-    const body = { symbols: { tickers: tvIdler, query: { types: [] } }, columns: TARAMA_KOLONLARI };
-    const j = await getJson('https://scanner.tradingview.com/global/scan', {
-      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
-    });
-    return j.data.map(item => {
-      const s = satirCoz(item);
-      if (harita) {
-        const b = borsalarBul(s.id, s.kod, harita);
-        if (b) s.borsalar = b;
+    try {
+      const body = { symbols: { tickers: tvIdler, query: { types: [] } }, columns: TARAMA_KOLONLARI };
+      const j = await getJson('https://scanner.tradingview.com/global/scan', {
+        method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
+      });
+      return j.data.map(item => {
+        const s = satirCoz(item);
+        if (harita) {
+          const b = borsalarBul(s.id, s.kod, harita);
+          if (b) s.borsalar = b;
+        }
+        return s;
+      });
+    } catch (_) {
+      // TradingView 403 yedeği: Kriptoları Binance resmi API'den, BIST/Döviz/Emtiayı Yahoo Finance'ten çek
+      const bMap = kriptoVar ? await binance24sHarita().catch(() => new Map()) : new Map();
+      const kur = sonUsdTryKuru;
+      const sonuc = [];
+      const yahooBekleyen = [];
+      for (const id of tvIdler) {
+        if (id.startsWith('BINANCE:') || id.startsWith('OKX:')) {
+          const sym = id.split(':')[1].toUpperCase();
+          const bItem = bMap.get(sym);
+          if (bItem) {
+            const s = binanceSatirDonustur(bItem, kur, harita);
+            s.id = id;
+            sonuc.push(s);
+          }
+        } else {
+          yahooBekleyen.push(id);
+        }
       }
-      return s;
-    });
+      for (let i = 0; i < yahooBekleyen.length; i += 6) {
+        const grup = yahooBekleyen.slice(i, i + 6);
+        const res = await Promise.all(grup.map(yahooTekSatir));
+        res.forEach(x => { if (x) sonuc.push(x); });
+      }
+      return sonuc;
+    }
   });
 }
 
 // Tek bir sembolün anlık canlı fiyat ve % değişimini ultra hafif şekilde getirir
 async function canliTekFiyat(id) {
   if (!id || id.startsWith('YAHOO:')) return null;
-  // Binance kripto paritelerinde TradingView gecikmesini aşmak için doğrudan Binance canlı ticker çek (1.5 sn önbellek)
   if (id.startsWith('BINANCE:')) {
     const sym = id.split(':')[1];
     return onbellekli('fiyat:' + id, 1_500, async () => {
       try {
-        // tradingDay = 00:00 UTC gün açılışına göre günlük % (TradingView ve ana tablo ile birebir tutarlı; 24hr kayan pencere zıplamasını önler)
         const j = await getJson(`https://data-api.binance.vision/api/v3/ticker/tradingDay?symbol=${encodeURIComponent(sym)}`);
         if (j && j.lastPrice != null) {
           return { sembol: id, fiyat: +j.lastPrice, degisim: j.priceChangePercent != null ? +j.priceChangePercent : null, zaman: Date.now() };
         }
       } catch (_) {}
+      try {
+        const j = await getJson(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(sym)}`);
+        if (j && j.lastPrice != null) {
+          return { sembol: id, fiyat: +j.lastPrice, degisim: j.priceChangePercent != null ? +j.priceChangePercent : null, zaman: Date.now() };
+        }
+      } catch (_) {}
+      return null;
+    });
+  }
+  return onbellekli('fiyat:' + id, 2_500, async () => {
+    try {
       const body = { symbols: { tickers: [id], query: { types: [] } }, columns: ['close', 'change'] };
       const j = await getJson('https://scanner.tradingview.com/global/scan', {
         method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
       });
       const item = j?.data?.[0];
-      if (!item || !item.d) return null;
-      return { sembol: id, fiyat: item.d[0], degisim: item.d[1], zaman: Date.now() };
-    });
-  }
-  return onbellekli('fiyat:' + id, 2_500, async () => {
-    const body = { symbols: { tickers: [id], query: { types: [] } }, columns: ['close', 'change'] };
-    const j = await getJson('https://scanner.tradingview.com/global/scan', {
-      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' },
-    });
-    const item = j?.data?.[0];
-    if (!item || !item.d) return null;
-    return { sembol: id, fiyat: item.d[0], degisim: item.d[1], zaman: Date.now() };
+      if (item && item.d) return { sembol: id, fiyat: item.d[0], degisim: item.d[1], zaman: Date.now() };
+    } catch (_) {}
+    const y = await yahooTekSatir(id);
+    return y ? { sembol: id, fiyat: y.fiyat, degisim: y.degisim, zaman: Date.now() } : null;
   });
 }
 
